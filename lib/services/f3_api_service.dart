@@ -29,6 +29,9 @@ class F3ApiService extends ChangeNotifier {
   );
   static const _client = 'f3-digital-weinke';
 
+  /// Largest `pageSize` the API accepts on its paginated list endpoints.
+  static const maxApiPageSize = 100;
+
   // Not a secret — a build-time default region for the national read views
   // before a user has signed in and set their own. Compile-time constant
   // injected via --dart-define.
@@ -163,13 +166,13 @@ class F3ApiService extends ChangeNotifier {
   ///   - a `hasMore`/`hasNextPage` boolean
   ///   - neither of those, in which case a short page just ends the walk
   ///     (the old single-big-`pageSize` behavior, unchanged)
-  /// The F3 API added stable pagination for events/locations/orgs in
-  /// August 2026 — this replaces the old `pageSize=5000`/`10000` "ask for
-  /// everything in one page" trick, which a newly server-enforced page cap
-  /// would now silently truncate. NOT verified against a live response in
-  /// this environment (no network access here to the real API) — the field
-  /// names above are a best-effort guess from common REST pagination
-  /// conventions; confirm against a real payload and adjust if it differs.
+  /// The F3 API's paginated list endpoints (events, locations, orgs) take a
+  /// zero-based `pageIndex` and a `pageSize` of at most 100 (MAX_PAGE_SIZE
+  /// in packages/api/src/lib/pagination.ts, checked against API 7.5.0 on
+  /// 2026-12-31). A larger `pageSize` is a 400 validation error, not a
+  /// truncated page, and `page` is not a parameter at all (it was silently
+  /// ignored). `/v1/org` returns `total`; `/v1/location` and `/v1/event`
+  /// return `totalCount`.
   /// Returns null if the very first page failed outright (a real failure —
   /// callers should fall back to cache/empty the same way a null [_get]
   /// result always has, not treat it as "confirmed zero"). A later page
@@ -177,21 +180,22 @@ class F3ApiService extends ChangeNotifier {
   Future<List<dynamic>?> _getAllPages(
     String basePath, {
     String? bearerOverride,
-    int pageSize = 500,
-    int maxPages = 40,
+    int pageSize = maxApiPageSize,
+    int maxPages = 200,
   }) async {
     final sep = basePath.contains('?') ? '&' : '?';
     final items = <dynamic>[];
-    var page = 1;
-    while (page <= maxPages) {
-      final data = await _get('$basePath${sep}page=$page&pageSize=$pageSize',
+    var pageIndex = 0;
+    while (pageIndex < maxPages) {
+      final data = await _get(
+          '$basePath${sep}pageIndex=$pageIndex&pageSize=$pageSize',
           bearerOverride: bearerOverride);
       if (data == null) {
-        if (page == 1) return null;
+        if (pageIndex == 0) return null;
         return items;
       }
       final pageItems = _extractListKey(data);
-      if (pageItems == null) return page == 1 ? null : items;
+      if (pageItems == null) return pageIndex == 0 ? null : items;
       items.addAll(pageItems);
 
       final total = _asInt(data['total']) ?? _asInt(data['totalCount']);
@@ -203,8 +207,8 @@ class F3ApiService extends ChangeNotifier {
       final shouldContinue = hasMoreFlag ||
           (total != null && items.length < total) ||
           (!hadPaginationFields && gotFullPage);
-      if (!shouldContinue) break;
-      page++;
+      if (!shouldContinue || pageItems.isEmpty) break;
+      pageIndex++;
     }
     return items;
   }

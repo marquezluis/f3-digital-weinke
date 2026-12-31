@@ -1,7 +1,8 @@
 // lib/services/auth_service.dart
 // Auth facade for the app. Supports local guest auth plus real OAuth 2.0 /
-// OIDC login against the F3 Nation auth server (auth2.f3nation.com,
-// Authorization Code + PKCE), and exposes future Slack/email entry points
+// OIDC login against the F3 Nation auth server (auth2.f3nation.com today,
+// the new provider at auth.f3nation.com/api/auth next; Authorization
+// Code + PKCE), and exposes future Slack/email entry points
 // without coupling UI to one backend.
 
 import 'dart:async';
@@ -12,6 +13,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:uuid/uuid.dart';
 import '../models/auth_models.dart';
+import '../utils/single_flight.dart';
 
 abstract class AuthService extends ChangeNotifier {
   AppUser? get currentUser;
@@ -64,18 +66,26 @@ class LocalAuthService extends AuthService {
   // Override with --dart-define=F3_AUTH_ISSUER=https://staging.auth2.f3nation.com
   // while testing against the staging client Tackle registered there.
   //
-  // auth3/Better Auth cutover (confirmed with Tackle 2026-11-05, prod host
-  // and date still undecided — staging is https://staging.auth3.f3nation.com):
-  // this should need ONLY this default flipped, nothing else. DW's public
-  // client migrates server-side (token_endpoint_auth_method "none",
-  // existing redirect URI carried over, no re-registration). Discovery
-  // (issuer: below, already used for sign-in and refresh) picks up
-  // Better Auth's own authorization_endpoint automatically; the hardcoded
-  // fallback in _endServerSession stays valid too since the legacy
-  // /api/oauth/* paths are kept as adapters forwarding to Better Auth.
-  // One real trap confirmed: never send prompt=consent — auth3 has no
-  // consent page and that 404s with no code. signInWithF3Nation below
-  // already only ever sends prompt=login.
+  // Move to the new F3 Nation sign-in provider (F3-Nation/f3-nation auth
+  // epic #2111, replacing the 2026-11-05 "auth3 migrates you automatically"
+  // plan): the new provider is a fresh Better Auth install at
+  // auth.f3nation.com with issuer https://auth.f3nation.com/api/auth, and
+  // it carries NO clients or tokens over from auth2. So the cutover is:
+  //   1. A nation admin registers DW again on the new provider as a public
+  //      ("browser or mobile app, stays signed in") client with this same
+  //      redirect URI. Expect a NEW client id.
+  //   2. Build with --dart-define=F3_AUTH_ISSUER=https://auth.f3nation.com/api/auth
+  //      and the new F3_OAUTH_CLIENT_ID. Discovery handles an issuer with
+  //      a path (<issuer>/.well-known/openid-configuration).
+  //   3. Register the same URI as a post-logout redirect URI too: the
+  //      new provider matches post_logout_redirect_uri exactly, and
+  //      _endServerSession sends it.
+  //   4. Every user signs in once; auth2 refresh tokens don't work there.
+  // The API checks each token's iss and aud, so DW's client also needs API
+  // access granted on the provider, and the API must accept the new
+  // issuer before any new-provider token works. Never send
+  // prompt=consent (no consent page); signInWithF3Nation only sends
+  // prompt=login. The default below stays auth2 until prod is live.
   static const _f3Issuer = String.fromEnvironment(
     'F3_AUTH_ISSUER',
     defaultValue: 'https://auth2.f3nation.com',
@@ -83,8 +93,8 @@ class LocalAuthService extends AuthService {
   static const _f3ClientId = String.fromEnvironment('F3_OAUTH_CLIENT_ID');
   static const _f3RedirectUri =
       'com.digitalweinke.f3nationapp:/oauth2redirect';
-  // 'offline_access' explicitly requested per auth3's cutover to strict
-  // OIDC — unlike the old server, auth3 only issues a refresh token when
+  // 'offline_access' explicitly requested for strict OIDC: the new
+  // provider only issues a refresh token when
   // the client asks for this scope, rather than always including one.
   // Without it, getF3AccessToken()'s refresh path would have nothing to
   // refresh with once a user's access token naturally expires.
@@ -100,6 +110,17 @@ class LocalAuthService extends AuthService {
 
   SharedPreferences? _prefs;
   AppUser? _currentUser;
+
+  // One token refresh at a time. The auth server rotates refresh tokens and
+  // treats a second use of the same one as a replay, revoking the whole
+  // token family, so two API calls that both see an expired access token
+  // must share a single refresh instead of each sending the old token.
+  final _refreshFlight = SingleFlight<String?>();
+
+  // Bumped whenever stored tokens are cleared (sign-out, unlink). A refresh
+  // that started before the clear checks it before writing, so a late
+  // response can't put tokens back after the user signed out.
+  int _tokenGeneration = 0;
 
   @override
   AppUser? get currentUser => _currentUser;
@@ -246,9 +267,7 @@ class LocalAuthService extends AuthService {
 
     final expiryRaw = await _secureStorage.read(key: _keyF3Expiry);
     final expiry = expiryRaw != null ? DateTime.tryParse(expiryRaw) : null;
-    final needsRefresh = expiry == null ||
-        expiry.isBefore(DateTime.now().add(const Duration(minutes: 1)));
-    if (!needsRefresh) return accessToken;
+    if (!_isExpiring(expiry)) return accessToken;
 
     final refreshToken = await _secureStorage.read(key: _keyF3RefreshToken);
     if (refreshToken == null) return accessToken; // best effort, may be expired
@@ -262,6 +281,26 @@ class LocalAuthService extends AuthService {
     // build was compiled without F3_OAUTH_CLIENT_ID.
     if (_f3ClientId.isEmpty) return accessToken;
 
+    return _refreshFlight.run(_refreshF3Token);
+  }
+
+  bool _isExpiring(DateTime? expiry) =>
+      expiry == null ||
+      expiry.isBefore(DateTime.now().add(const Duration(minutes: 1)));
+
+  /// Runs inside [_refreshFlight]. Reads the stored tokens again rather than
+  /// taking the caller's copies: a caller can read the old tokens, then
+  /// reach here just after another refresh finished and rotated them, and
+  /// sending that old refresh token would be a replay.
+  Future<String?> _refreshF3Token() async {
+    final generation = _tokenGeneration;
+    final accessToken = await _secureStorage.read(key: _keyF3AccessToken);
+    if (accessToken == null) return null;
+    final expiryRaw = await _secureStorage.read(key: _keyF3Expiry);
+    final expiry = expiryRaw != null ? DateTime.tryParse(expiryRaw) : null;
+    if (!_isExpiring(expiry)) return accessToken; // already refreshed
+    final refreshToken = await _secureStorage.read(key: _keyF3RefreshToken);
+    if (refreshToken == null) return accessToken;
     try {
       final result = await _appAuth
           .token(
@@ -280,6 +319,9 @@ class LocalAuthService extends AuthService {
           .timeout(const Duration(seconds: 15));
       final refreshed = result.accessToken;
       if (refreshed == null) return accessToken;
+      // Signed out or unlinked while the refresh was running: drop the
+      // result rather than storing tokens for a session the user ended.
+      if (generation != _tokenGeneration) return null;
       await _storeF3Tokens(
         accessToken: refreshed,
         refreshToken: result.refreshToken ?? refreshToken,
@@ -360,9 +402,27 @@ class LocalAuthService extends AuthService {
   /// Takes its endpoints from OIDC discovery (`issuer:`) first, same as
   /// [signInWithF3Nation] and [getF3AccessToken]'s refresh — the discovery
   /// document is the source of truth and can change without an app update
-  /// (e.g. the auth3 cutover). The hardcoded `/api/oauth/*` paths only run
+  /// (e.g. the move to the new provider). The hardcoded paths only run
   /// as a last-resort fallback if discovery itself fails (e.g. the
   /// `.well-known` document is briefly unreachable), not the primary path.
+  // Last-resort endpoints for when discovery is unreachable. auth2 has a
+  // bare-origin issuer and /api/oauth/* routes; the new provider's issuer
+  // ends in /api/auth and its routes sit under it at /oauth2/*.
+  static bool get _issuerIsNewProvider => _f3Issuer.endsWith('/api/auth');
+
+  static AuthorizationServiceConfiguration get _fallbackServiceConfiguration =>
+      _issuerIsNewProvider
+          ? const AuthorizationServiceConfiguration(
+              authorizationEndpoint: '$_f3Issuer/oauth2/authorize',
+              tokenEndpoint: '$_f3Issuer/oauth2/token',
+              endSessionEndpoint: '$_f3Issuer/oauth2/end-session',
+            )
+          : const AuthorizationServiceConfiguration(
+              authorizationEndpoint: '$_f3Issuer/api/oauth/authorize',
+              tokenEndpoint: '$_f3Issuer/api/oauth/token',
+              endSessionEndpoint: '$_f3Issuer/api/oauth/logout',
+            );
+
   Future<void> _endServerSession() async {
     if (_f3ClientId.isEmpty) return;
     final idToken = await _secureStorage.read(key: _keyF3IdToken);
@@ -392,11 +452,7 @@ class LocalAuthService extends AuthService {
             EndSessionRequest(
               idTokenHint: idToken,
               postLogoutRedirectUrl: _f3RedirectUri,
-              serviceConfiguration: const AuthorizationServiceConfiguration(
-                authorizationEndpoint: '$_f3Issuer/api/oauth/authorize',
-                tokenEndpoint: '$_f3Issuer/api/oauth/token',
-                endSessionEndpoint: '$_f3Issuer/api/oauth/logout',
-              ),
+              serviceConfiguration: _fallbackServiceConfiguration,
             ),
           )
           .timeout(const Duration(seconds: 15));
@@ -406,6 +462,7 @@ class LocalAuthService extends AuthService {
   }
 
   Future<void> _clearF3Tokens() {
+    _tokenGeneration++;
     return Future.wait([
       _secureStorage.delete(key: _keyF3AccessToken),
       _secureStorage.delete(key: _keyF3RefreshToken),

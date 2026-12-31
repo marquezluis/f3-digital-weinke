@@ -657,7 +657,9 @@ class _WorkoutScreenState extends State<WorkoutScreen> {
               : null,
           // Matches the shield FAB pattern used for Spartan elsewhere in the
           // app (shell_screen.dart) — was crowding the AppBar's icon row.
-          floatingActionButton: plan != null
+          // Hidden unless the build turned the AI coach on.
+          floatingActionButton: plan != null &&
+                  SpartanService.instance.isConfigured
               ? FloatingActionButton(
                   heroTag: 'weinkeSpartanFab',
                   backgroundColor: F3Colors.catCoupon,

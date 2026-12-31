@@ -11,6 +11,21 @@ whether or not that build shipped, so "how many builds have we done on
 
 ## [Unreleased]
 
+### Fixed (F3 API pagination, token refresh)
+- Browse AOs, the AO map and the region list load again against the
+  current F3 API: list calls now send `pageIndex` and `pageSize=100`
+  (the API's limit) instead of `page=` and `pageSize=500`, which the API
+  rejects.
+- Signing in stays reliable when several screens refresh at once: token
+  refreshes now run one at a time, so a reused refresh token can't get
+  the session revoked, and a refresh that finishes after sign-out no
+  longer stores tokens again.
+
+### Changed (AI coach off by default)
+- The Spartan AI coach is off unless a build sets
+  `ENABLE_AI_COACH=true`. With it off, the Spartan buttons are hidden and
+  no Gemini key is needed.
+
 ### Added (full Profile regroup, PROF-01..06)
 - The Profile tab now routes to a new `profile_hub_screen.dart` instead of
   straight to Settings — identity up top (PROF-01), then PAX Vault trends
