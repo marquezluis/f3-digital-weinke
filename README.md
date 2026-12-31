@@ -168,9 +168,11 @@ hardcoded or committed. Create `dart-defines.json` at the project root
 | Key | Required? | Purpose |
 |---|---|---|
 | `F3_OAUTH_CLIENT_ID` | Yes, for sign-in | The app's registered public OAuth client id. Without it, `LocalAuthService.f3LoginAvailable` is false and the sign-in CTA is hidden — the app still runs, just local-only. |
-| `F3_AUTH_ISSUER` | No (defaults to `https://auth2.f3nation.com`) | Override to point sign-in at staging, e.g. `https://staging.auth2.f3nation.com`. |
+| `F3_AUTH_ISSUER` | No (defaults to `https://auth2.f3nation.com`) | Override to point sign-in at staging, e.g. `https://staging.auth2.f3nation.com`. For the new F3 sign-in provider use `https://auth.f3nation.com/api/auth`, with the client id it issues (DW has to be registered there again; see `docs/learnings-for-official-app.md`). |
 | `F3_API_BASE_URL` | No (defaults to `https://api.f3nation.com`) | Override to point API reads/writes at staging. Pair with a staging `F3_AUTH_ISSUER` — staging-issued tokens only verify against staging's own JWKS. |
 | `F3_API_ORG_ID` | No | A build-time default region, used for national read views before a user has signed in and set their own. |
+| `ENABLE_AI_COACH` | No (defaults to `false`) | Set to `true` to turn on the Spartan AI coach. Off, there are no Spartan buttons and no Gemini calls. Leave it off for demo and shared builds. |
+| `GEMINI_API_KEY` | Only with `ENABLE_AI_COACH=true` | The coach's Gemini key. Ignored when the coach is off. |
 
 There is **no API key to configure** — the app has never shipped one. Reads
 that must work before sign-in (map/AO browse) go through the F3 API's

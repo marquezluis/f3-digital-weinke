@@ -3,6 +3,7 @@
 
 import 'dart:convert';
 import 'package:google_generative_ai/google_generative_ai.dart';
+import '../config/app_config.dart';
 import '../models/workout_plan.dart';
 
 class SpartanService {
@@ -17,8 +18,10 @@ class SpartanService {
   SpartanService._internal();
 
   /// Initialize the service with the API key from settings.
+  /// Does nothing (leaves the coach unconfigured) unless the build set
+  /// ENABLE_AI_COACH=true; see [kAiCoachEnabled].
   void init(String apiKey) {
-    if (apiKey.isNotEmpty) {
+    if (kAiCoachEnabled && apiKey.isNotEmpty) {
       _apiKey = apiKey;
       _model = GenerativeModel(
         model: 'gemini-3.5-flash',
@@ -39,7 +42,8 @@ class SpartanService {
     }
   }
 
-  /// Returns true if the Gemini API key was provided at build time.
+  /// True only when the build enabled the coach and provided a Gemini key.
+  /// UI hides every Spartan entry point when this is false.
   bool get isConfigured => _model != null;
 
   // ── 1. The "Co-Q" Chatbot & Gloom Weather Prep ─────────────────────────────

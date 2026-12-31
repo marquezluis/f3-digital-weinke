@@ -4,7 +4,9 @@ For Moneyball's ground-up build. This is what Digital Weinke (DW) has to hand
 over — access patterns, API quirks, auth lessons, Q workflow logic, field UX,
 and answers to the wireframes' own open questions — not the codebase itself.
 Everything here is drawn from working, tested code as of this demo-prep pass
-(`feat/moneyball-wireframe-demo`), not speculation.
+(`feat/moneyball-wireframe-demo`), not speculation. The API notes below
+were re-checked against the F3 API's code and OpenAPI spec on `main` (API
+7.5.0) on 2026-12-31, not against live responses.
 
 ## API access patterns, by flow
 
@@ -14,16 +16,16 @@ DW has never shipped a shared app-level API key.
 
 | Flow | Endpoint(s) | Notes |
 |---|---|---|
-| **Sign in / identity** | OIDC discovery against `auth2.f3nation.com`, then `GET /v1/me/profile` | `auth2`, not `auth` — the old standalone server. Discovery doc confirms `/api/oauth/authorize` + `/api/oauth/token`. |
+| **Sign in / identity** | OIDC discovery against the issuer, then `GET /v1/me/profile` | Today: `auth2.f3nation.com` (`/api/oauth/*`). Next: the new provider, issuer `https://auth.f3nation.com/api/auth` (`/oauth2/*` under it). See auth lessons. |
 | **Browse AOs (signed out)** | `GET /v1/location` (paginated), `GET /v1/event` (paginated), `GET /v1/org` (paginated) | All three serve DW's public read tier with no Authorization header — the real precedent for "browse before account" (see open questions below). |
-| **Schedule (a PAX's calendar)** | `GET /v1/event-instance/calendar-home-schedule?regionOrgId=…&userId=…&startDate=…&limit=…` | `regionOrgId` + `userId` are both required — omit either and the endpoint 400s and silently looks like "nothing scheduled" unless the caller checks for that explicitly. |
+| **Schedule (a PAX's calendar)** | `GET /v1/event-instance/calendar-home-schedule?regionOrgId=…&userId=…&startDate=…&limit=…` | `regionOrgId` is required: omit it and the endpoint 400s, which silently looks like "nothing scheduled" unless the caller checks. `userId` is optional and only used for a caller with a session (for HC/Q status and `onlyUserEvents`); signed out, it is ignored and only public instances come back. |
 | **HC (sign up)** | `POST /v1/attendance` `{eventInstanceId, userId, attendanceTypeIds: [1]}` | Self-signup needs only the user's own token — no editor role. |
 | **Un-HC** | `DELETE /v1/attendance/event-instance/{id}/user/{id}` | Deletes the whole attendance record — if the PAX was Q, this drops the Q too. |
 | **Take Q** | `POST /v1/attendance/take-q` `{eventInstanceId, userId}` | |
 | **Drop Q (stay HC'd)** | `DELETE /v1/attendance/remove-q` with a JSON body, not query params | See quirk below — this one bit us. |
 | **Who's HC'd/Q'd (preblast visibility)** | `GET /v1/attendance/event-instance/{id}?isPlanned=true` | Needs *some* authenticated caller, confirmed — not fully public. |
 | **Preblast** | `POST /v1/event-instance` `{id, orgId, startDate, preblast, preblastRich, preblastTs, isActive}` | `orgId` must be the event's own **AO**-level org, never the region — sending the region reassigns the event to it. `preblastRich` (a minimal Slack rich_text block) is required too: the API's `hasPreblast` flag other consumers (Slackbot) trust is computed from `preblastRich IS NOT NULL`, not the plain-text column. |
-| **Backblast + attendance publish** | `POST /v1/event-instance` (backblast text + counts), `POST /v1/attendance/actual` per PAX | Same AO-org-id rule as preblast. `attendanceTypeIds`: `1` = PAX, `2` = Q, `3` = Co-Q. |
+| **Backblast + attendance publish** | `POST /v1/event-instance` (backblast text + counts), `POST /v1/attendance/actual` per PAX | Same AO-org-id rule as preblast. `attendanceTypeIds`: `1` = PAX, `2` = Q, `3` = Co-Q. The API now also has `POST /v1/event-instance/backblast`, which saves the fields, event type and the whole actual attendance list (`q`/`co_q`/`pax`) in one transaction. A new build should use that instead of DW's two-step write. |
 | **Past Qs with no backblast posted** | `GET /v1/event-instance/past-qs?userId=…&regionOrgId=…&notPostedOnly=true` | Powers "which of my Q'd events still need a backblast." |
 | **Self-service profile edit** | `PATCH /v1/me/profile` | Switched to this from an app-key `POST /v1/user` this pass — see auth lessons. |
 | **Editable locations (admin)** | `GET /v1/location?onlyMine=true`, `POST /v1/location` | Server-side-enforced editor role, resolved from the bearer token. |
@@ -47,20 +49,23 @@ not an afterthought.
   read their input from the request body, not the query string.** A query
   string there fails the server's own input validation with a 400
   ("expected object, received undefined") before the handler even runs.
-- **`/v1/org` has no server-side name/search filter** — `name`/`search`/`q`
-  params are silently ignored and `total` stays the same regardless. Fetch
-  once, cache, and filter client-side instead of hitting the endpoint per
-  keystroke.
-- **As of August 2026, events/locations/orgs gained "stable pagination."**
-  The old approach — one request with an oversized `pageSize` to get
-  everything in one page — is a time bomb once the server starts enforcing
-  a real page cap; it'll silently truncate instead of erroring. Walk pages
-  and stop on an explicit `total`/`hasMore` signal, not on "the page I asked
-  for came back."
+- **`/v1/org` searches with `searchTerm`, nothing else.** `name`/`search`/`q`
+  are silently ignored (unknown query params are dropped), which is what DW
+  hit. `searchTerm` matches org name or description. DW still fetches once
+  and filters client-side, which also works offline.
+- **List endpoints page with `pageIndex` (zero-based) and `pageSize` (max
+  100).** A `pageSize` over 100 is a 400 validation error, not a truncated
+  page, and `page` is not a parameter. Omitting both returns one default
+  page of 10, not everything. `/v1/org` returns `total`; `/v1/location`
+  and `/v1/event` return `totalCount`. DW's own walk sent `page=` and
+  `pageSize=500` until 2026-12-31, so against the current API its first
+  request failed and Browse fell back to cache. Walk pages and stop on the
+  total, not on "the page I asked for came back."
 - **Region/org ids need strict numeric types in write payloads**, not
   numeric-looking strings. Validate client-side before sending — a
   malformed id is a confusing server error otherwise, not a clear one.
-- **`/v1/location`'s own `orgId` is the region, not the AO.** The AO's own
+- **`/v1/location` carries the region, not the AO** (the field is now
+  named `regionId`, with `regionName`; older responses called it `orgId`). The AO's own
   identity (name, org id, for a logo lookup) only shows up by joining
   `/v1/event`'s `parents[].parentId` against `/v1/location` on
   `locationId` — `/v1/location` alone can't answer "what AO is this."
@@ -87,22 +92,32 @@ not an afterthought.
   strict OIDC.** A looser server may always include a refresh token; a
   strict one only issues one when the client scope says so — losing that
   scope silently breaks "stay signed in."
-- **The auth3/Better Auth cutover (confirmed with Tackle, 2026-11-05;
-  prod host and date still undecided, staging is
-  `staging.auth3.f3nation.com`) is a clean example of discovery paying
-  for itself.** auth3 is a separate Cloud Run service; existing public
-  clients migrate server-side (same redirect URI, `token_endpoint_auth_method:
-  "none"`, no re-registration needed) and discovery
-  (`<issuer>/.well-known/openid-configuration`) returns a genuinely mixed
-  set of endpoints — `authorization_endpoint` under Better Auth's own
-  `/api/auth2/oauth2/...` route, while `token_endpoint` and
-  `end_session_endpoint` stay at the legacy `/api/oauth/token` and
-  `/api/oauth/logout` paths (kept as adapters forwarding into Better
-  Auth). A client built on discovery needs zero code changes for this;
-  one hardcoding any of those paths needs to track the split by hand.
-  One real trap: **never send `prompt=consent`** — auth3 has no consent
-  page, and that 404s with no authorization code at all. `prompt=login`
-  is fine and is what forces the account chooser on a fresh sign-in.
+- **Moving providers means registering again, not a server-side
+  migration.** The 2026-11-05 plan said auth3 would carry public clients
+  over. That plan was replaced by the F3 auth epic (#2111 in
+  F3-Nation/f3-nation): the new provider is a fresh Better Auth install at
+  `auth.f3nation.com`, issuer `https://auth.f3nation.com/api/auth`, and it
+  brings no clients or tokens with it. For DW that means: a nation admin
+  registers it again as a public "stays signed in" client (expect a new
+  client id), its redirect URI is also registered as a post-logout
+  redirect URI (matched exactly), the build gets the new issuer and client
+  id, and every user signs in once. Discovery handles an issuer with a
+  path, so the code needs no endpoint changes; DW's last-resort logout
+  fallback now picks `/oauth2/*` for the new issuer.
+- **The API checks `iss` and `aud`, not a client allow-list.** A
+  new-provider token works only once the client has API access on the
+  provider and the API accepts the new issuer.
+- **Never send `prompt=consent`.** The provider has no consent page.
+  `prompt=login` is fine and is what forces the account chooser on a fresh
+  sign-in.
+- **Serialize token refreshes.** Refresh tokens rotate, and a second use of
+  the same refresh token is treated as a replay that revokes the whole
+  token family, so the user is silently signed out. Two API calls that both
+  find the access token expired must share one refresh. DW now runs every
+  refresh through one in-flight Future (`SingleFlight` in
+  `lib/utils/single_flight.dart`), re-reads the stored refresh token inside
+  it, and drops a refresh result that lands after sign-out. The
+  Convergence plan lists the same mutex as an M0 requirement.
 - **A token-refresh call needs its own timeout, independent of the rest
   of your HTTP client's defaults.** A stalled connection to the token
   endpoint with no timeout hangs that await forever with nothing to
@@ -182,10 +197,10 @@ not an afterthought.
   but it's the kind of signal a ground-up build's region-approval flow
   could reasonably key off, rather than inventing one from scratch.
 - **"Is a private Q plan field actually necessary, or can the client
-  just keep it local?"** — DW keeps its own Weinke draft entirely
-  device-local (never sent to the API, only the already-public preblast
-  text is), and that's held up fine in practice. A private
-  server-side field buys cross-device continuity (a different device
-  picking up where another left off) at the cost of a real schema
-  addition; local-only is the cheaper default if that continuity isn't a
-  priority for v1.
+  just keep it local?"** — DW's experience, for what it's worth: DW keeps
+  its Weinke draft on the device (only the public preblast text goes to
+  the API), and that has held up for a single Q on a single phone. What it
+  can't do is what a server-side plan gives you: a Co-Q or Site Q seeing
+  the plan, and picking it up on another device. The Convergence plan
+  chose a private server-side `q_plan` for the M5 Q Planner, and DW's
+  local draft is a fine stand-in until then, not an argument against it.

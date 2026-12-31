@@ -28,6 +28,7 @@ import '../l10n/app_localizations.dart';
 import '../models/auth_models.dart';
 import '../services/auth_service.dart';
 import '../services/current_workout_service.dart';
+import '../services/spartan_service.dart';
 import '../theme/app_theme.dart';
 import 'home_screen.dart';
 import 'map_cal_screen.dart';
@@ -112,18 +113,22 @@ class ShellScreen extends StatelessWidget {
             index: index,
             children: _screens,
           ),
-          // Spartan Co-Q reachable from every main tab.
-          floatingActionButton: FloatingActionButton(
-            heroTag: 'spartanFab',
-            backgroundColor: F3Colors.catCoupon,
-            foregroundColor: Colors.white,
-            tooltip: l10n.navSpartanCoQ,
-            onPressed: () => Navigator.push(
-              context,
-              MaterialPageRoute(builder: (_) => const SpartanChatScreen()),
-            ),
-            child: const Icon(Icons.shield_rounded),
-          ),
+          // Spartan Co-Q reachable from every main tab, only in builds that
+          // turned the AI coach on (see kAiCoachEnabled).
+          floatingActionButton: SpartanService.instance.isConfigured
+              ? FloatingActionButton(
+                  heroTag: 'spartanFab',
+                  backgroundColor: F3Colors.catCoupon,
+                  foregroundColor: Colors.white,
+                  tooltip: l10n.navSpartanCoQ,
+                  onPressed: () => Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                        builder: (_) => const SpartanChatScreen()),
+                  ),
+                  child: const Icon(Icons.shield_rounded),
+                )
+              : null,
           bottomNavigationBar: Container(
             decoration: BoxDecoration(
               border: Border(
